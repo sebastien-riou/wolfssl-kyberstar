@@ -1,0 +1,12 @@
+#!/bin/bash
+# Flash the PoC to a NUCLEO-F207ZG with STMicroelectronics' STM32CubeProgrammer CLI, and start it.
+# Usage: ./flash [stlink-index] [elf] [addr]
+# Adapted from cm-trace-stm32f207/flash.
+set -ex
+
+index=${1:-0}
+name=${2:-poc-mlkem-umull-m3.elf}
+addr=${3:-0x08000000}
+# power cycle to make any latent change to option bytes visible
+STM32_Programmer_CLI --connect port=swd index=${index} -halt --power off index=${index} --power on index=${index}
+STM32_Programmer_CLI --connect port=swd index=${index} -halt --optionbytes displ --erase all --download ${name} ${addr} --start

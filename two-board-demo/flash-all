@@ -1,0 +1,70 @@
+#!/bin/bash
+# Flash both boards for the two-board SPI timing demo, over their on-board ST-LINKs.
+# The victim is flashed first (so it is serving before the attacker starts), then the attacker.
+#
+# With two ST-LINKs attached they appear at probe indices 0,1,... This script auto-detects which
+# probe is the F207 (victim, device ID 0x411) and which is the U5A5 (attacker, any other ID), or you
+# can pass the indices explicitly.
+#
+# Usage:
+#   ./flash-all                      # auto-detect victim/attacker probes and flash both
+#   ./flash-all <victim_idx> <attacker_idx>
+#   ./flash-all --list               # just list the attached ST-LINK probes and their device IDs
+#
+# Requires STM32CubeProgrammer's STM32_Programmer_CLI on PATH. Build first with ./build-all.
+set -e
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI="${CLI:-STM32_Programmer_CLI}"
+VELF="$HERE/victim-f207/victim-f207.elf"
+AELF="$HERE/attacker-u5a5/build/x-cube-kyberslash.elf"
+F2_DEVID="0x411"    # STM32F2xx -> victim
+
+command -v "$CLI" >/dev/null 2>&1 || { echo "ERROR: $CLI not on PATH (install STM32CubeProgrammer)." >&2; exit 1; }
+
+# device ID reported by a probe at a given index (hotplug: no reset/halt), e.g. "0x411"
+probe_devid() {
+  "$CLI" -c port=swd index="$1" mode=HOTPLUG 2>/dev/null \
+    | grep -iE "Device ID" | grep -oiE "0x[0-9a-f]+" | head -1
+}
+
+# list probe indices from `-l st-link-only`
+probe_indices() {
+  "$CLI" -l st-link-only 2>/dev/null | grep -oiE "Probe [0-9]+" | grep -oE "[0-9]+"
+}
+
+if [ "$1" = "--list" ]; then
+  echo "attached ST-LINK probes:"
+  for i in $(probe_indices); do echo "  index $i : device ID $(probe_devid "$i")"; done
+  exit 0
+fi
+
+[ -f "$VELF" ] || { echo "ERROR: $VELF not found -- run ./build-all first." >&2; exit 1; }
+[ -f "$AELF" ] || { echo "ERROR: $AELF not found -- run ./build-all first." >&2; exit 1; }
+
+if [ -n "$1" ] && [ -n "$2" ]; then
+  VIDX="$1"; AIDX="$2"
+else
+  echo "auto-detecting probes (F207 device ID $F2_DEVID -> victim, other -> attacker)..."
+  VIDX=""; AIDX=""
+  for i in $(probe_indices); do
+    id="$(probe_devid "$i")"
+    echo "  index $i : device ID ${id:-?}"
+    if [ "${id,,}" = "$F2_DEVID" ]; then VIDX="$i"; else [ -n "$id" ] && AIDX="$i"; fi
+  done
+  if [ -z "$VIDX" ] || [ -z "$AIDX" ]; then
+    echo "ERROR: could not identify both boards. Use: ./flash-all <victim_idx> <attacker_idx>" >&2
+    echo "       (see './flash-all --list')" >&2
+    exit 1
+  fi
+fi
+
+echo "victim (F207)   -> ST-LINK index $VIDX"
+echo "attacker (U5A5) -> ST-LINK index $AIDX"
+
+echo; echo "==== flashing victim (F207) ===="
+( cd "$HERE/victim-f207"   && ./flash "$VIDX" )
+echo; echo "==== flashing attacker (U5A5) ===="
+( cd "$HERE/attacker-u5a5" && ./flash "$AIDX" )
+echo; echo "==== done: both boards flashed and started ===="
+echo "open both ST-LINK VCPs at 115200 (victim USART3, attacker USART1) to see the output."

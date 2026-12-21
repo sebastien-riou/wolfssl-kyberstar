@@ -1,0 +1,6 @@
+victim-f207/*.o
+victim-f207/*.elf
+victim-f207/*.bin
+victim-f207/*.map
+victim-f207/.build-flags
+attacker-u5a5/build/

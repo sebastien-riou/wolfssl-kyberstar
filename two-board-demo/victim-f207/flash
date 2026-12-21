@@ -1,0 +1,14 @@
+#!/bin/bash
+# Flash the VICTIM firmware to a NUCLEO-F207ZG with STM32CubeProgrammer CLI, and start it.
+# With two ST-LINKs attached, pass the F207's probe index (list them: STM32_Programmer_CLI -l st-link-only).
+# Usage: ./flash [stlink-index] [elf] [addr]
+set -e
+index=${1:-0}
+name=${2:-victim-f207.elf}
+addr=${3:-0x08000000}
+if [[ ! ${index} =~ ^[0-9]+$ ]]; then
+    echo "usage: $0 [probe_index] [elf_file] [address]" >&2; exit 1
+fi
+set -x
+STM32_Programmer_CLI --connect port=swd index=${index} -halt --power off index=${index} --power on index=${index}
+STM32_Programmer_CLI --connect port=swd index=${index} -halt --erase all --download ${name} ${addr} --start

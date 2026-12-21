@@ -1,0 +1,70 @@
+#!/bin/bash
+# Rebuild both firmwares for the two-board SPI timing demo:
+#   - victim  (NUCLEO-F207ZG, cortex-m3, links the repo-root wolfCrypt build)
+#   - attacker(NUCLEO-U5A5ZJ-Q, cortex-m33, links an M33 wolfCrypt for the mode-'k' public-key check)
+#
+# Usage:
+#   ./build-all            # build both (DEFAULT: both boards on HSE crystal -- victim 24 MHz, attacker 160 MHz)
+#   ./build-all clean      # clean both, then build
+#   GCC_PATH=/path/bin ./build-all      # override the arm-none-eabi toolchain bin dir
+#   VIC_HSI=1 ./build-all               # victim on 16 MHz HSI (RC) instead of HSE crystal
+#   ATT_HSI=1 ./build-all               # attacker on HSI (RC) instead of HSE crystal
+#   VIC_HSI=1 ATT_HSI=1 ./build-all     # all-RC baseline (reproduces the ~161 ppm floor)
+#   HSE_HZ=8000000 ./build-all          # attacker quartz is 8 MHz, not the default 16 MHz
+#   SHARED_CLK=1 ./build-all            # attacker clocks the victim from MCO1/PA8 (shared-clock PCB model)
+set -e
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+
+# arm-none-eabi toolchain: default to the xPack GCC 14.2.1, else whatever is on PATH.
+GCC_PATH="${GCC_PATH:-/opt/toolchains/arm-none-eabi-gcc/xpack-arm-none-eabi-gcc-14.2.1-1.1/bin}"
+if [ ! -x "$GCC_PATH/arm-none-eabi-gcc" ]; then
+  if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
+    GCC_PATH="$(dirname "$(command -v arm-none-eabi-gcc)")"
+  else
+    echo "ERROR: arm-none-eabi-gcc not found. Set GCC_PATH=/path/to/toolchain/bin." >&2
+    exit 1
+  fi
+fi
+echo "toolchain: $GCC_PATH"
+
+# The victim links wolfCrypt built by the repo-root ./setup; build it once if missing.
+if [ ! -f "$ROOT/wolfssl-build/lib/libwolfssl.a" ]; then
+  echo "wolfCrypt not built yet -> running the repo-root ./setup (one-time, a few minutes)..."
+  ( cd "$ROOT" && PATH="$GCC_PATH:$PATH" ./setup )
+fi
+
+# The attacker links a Cortex-M33 wolfCrypt carrying the public-key verifier (mode 'k'), built by
+# './setup m33'; build it once if missing.
+if [ ! -f "$ROOT/wolfssl-build-m33/lib/libwolfssl.a" ]; then
+  echo "attacker wolfCrypt (M33) not built yet -> running the repo-root ./setup m33 (one-time, a few minutes)..."
+  ( cd "$ROOT" && PATH="$GCC_PATH:$PATH" ./setup m33 )
+fi
+
+CLEAN=0
+[ "$1" = "clean" ] && CLEAN=1
+
+# Clocks: default = HSE (crystal) on BOTH boards. Per-board override to HSI (RC):
+#   VIC_HSI=1  victim  -> 16 MHz HSI        ATT_HSI=1  attacker -> HSI
+# This lets you sweep all four clock-source corners for the RC-vs-crystal comparison.
+VFLAGS=""
+[ "${VIC_HSI:-0}" = "1" ] && VFLAGS="VIC_HSI=1"
+AFLAGS=""
+[ "${ATT_HSI:-0}" = "1" ] && AFLAGS="ATT_HSI=1"
+[ -n "${HSE_HZ:-}" ] && AFLAGS="$AFLAGS HSE_HZ=$HSE_HZ"
+# SHARED_CLK=1: attacker emits 8 MHz on MCO1/PA8 to clock the victim (shared-clock PCB model; wire
+# PA8/CN12-23 -> victim OSC_IN PH0/CN11-29, victim SB148 ON / SB112,SB149 OFF). Victim stays the default build.
+[ "${SHARED_CLK:-0}" = "1" ] && AFLAGS="$AFLAGS SHARED_CLK=1"
+
+echo; echo "==== victim (F207) ===="
+if [ "$CLEAN" = "1" ]; then make -C "$HERE/victim-f207" clean; fi
+PATH="$GCC_PATH:$PATH" make -C "$HERE/victim-f207" $VFLAGS
+
+echo; echo "==== attacker (U5A5) ===="
+if [ "$CLEAN" = "1" ]; then make -C "$HERE/attacker-u5a5" GCC_PATH="$GCC_PATH" clean; fi
+make -C "$HERE/attacker-u5a5" GCC_PATH="$GCC_PATH" $AFLAGS
+
+echo; echo "==== built ===="
+echo "  victim  : $HERE/victim-f207/victim-f207.elf (.bin)"
+echo "  attacker: $HERE/attacker-u5a5/build/x-cube-kyberslash.elf (.bin)"
