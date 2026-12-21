@@ -1,0 +1,164 @@
+#!/bin/bash
+# Extract and cross-build wolfCrypt 5.9.4 for Cortex-M3 with ML-KEM, exactly as this PoC links against it.
+#
+#   ./setup            # ORIGINAL wolfCrypt -> wolfssl-build         (the leak is present)
+#   ./setup patched    # wolfCrypt + the Section-12 fix -> wolfssl-build-patched  (leak removed)
+#
+# then build the PoC against whichever you want:
+#   make                                        # links wolfssl-build (original): attack recovers the key
+#   make WOLFSSL_BUILD=wolfssl-build-patched    # links the patched build: attack detects no leak and stops
+#
+# Expects the wolfSSL release tarball (wolfssl-5.9.4-stable.tar.gz) next to this PoC or in the parent directory,
+# and arm-none-eabi-gcc on PATH (override the prefix with TOOLCHAIN=...). Needs autoconf/automake/libtool for
+# autogen.sh (the stable tarball ships no pre-generated configure).
+set -e
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE"
+
+MODE="${1:-original}"
+TARBALL_NAME=wolfssl-5.9.4-stable.tar.gz
+case "$MODE" in
+  original) SRC=wolfssl-5.9.4-stable;         PREFIX="$HERE/wolfssl-build" ;;
+  patched)  SRC=wolfssl-5.9.4-stable-patched; PREFIX="$HERE/wolfssl-build-patched" ;;
+  *) echo "usage: $0 [original|patched]"; exit 1 ;;
+esac
+echo "build mode: $MODE  (source: $SRC, install: $PREFIX)"
+TOOLCHAIN=${TOOLCHAIN:-arm-none-eabi}
+
+# locate the tarball
+TARBALL=
+for d in . .. ../..; do
+  if [ -f "$d/$TARBALL_NAME" ]; then TARBALL="$d/$TARBALL_NAME"; break; fi
+done
+if [ -z "$TARBALL" ]; then
+  echo "ERROR: $TARBALL_NAME not found in . .. or ../.. -- download it from"
+  echo "       https://www.wolfssl.com/download/ (or github.com/wolfSSL/wolfssl releases) and place it next to this script."
+  exit 1
+fi
+echo "using tarball: $TARBALL"
+
+command -v "$TOOLCHAIN-gcc" >/dev/null || { echo "ERROR: $TOOLCHAIN-gcc not on PATH"; exit 1; }
+
+# fresh extract (the tarball always unpacks to wolfssl-5.9.4-stable)
+rm -rf "$SRC" "$PREFIX" wolfssl-5.9.4-stable
+tar xzf "$TARBALL"
+[ "$MODE" = patched ] && mv wolfssl-5.9.4-stable "$SRC"
+
+# Apply the Section-12 fix to the compression macros: compute the 64-bit compression multiply with Cortex-M3
+# "small multiply" (MUL, 32x32->32) partial products instead of the 64-bit UMULL. On Cortex-M3 MUL is a fixed
+# 1-cycle, data-independent instruction, whereas UMULL early-terminates depending on its operand; the result is
+# identical (same value, mod 2^64). This is a Cortex-M3-SPECIFIC illustration -- wolfSSL must port and timing-
+# verify an equivalent for every core it ships on. Patches only the WORD64 "mul" branch actually compiled here.
+if [ "$MODE" = patched ]; then
+python3 - "$SRC/wolfcrypt/src/wc_mlkem_poly.c" <<'PY'
+import sys
+f = sys.argv[1]; s = open(f).read()
+old10 = ("#define TO_COMP_WORD_10(v, i, j, k) \\\n"
+         "    (sword16)((((MLKEM_V54 << 10) * (word64)(v)[(i) * MLKEM_N + (j) + (k)]) + \\\n"
+         "               MLKEM_V54_HALF) >> 54)")
+new10 = r'''#define TO_COMP_WORD_10(v, i, j, k) __extension__({ \
+    unsigned int _c = (unsigned short)(v)[(i) * MLKEM_N + (j) + (k)]; \
+    unsigned int _ql, _qh, _h, _t, _p; \
+    __asm__( \
+        "movw %[t], #%c[k0]\n\t  mul  %[ql], %[c], %[t]\n\t"   /* coeff * (K      & 0xffff) */ \
+        "movw %[t], #%c[k1]\n\t  mul  %[qh], %[c], %[t]\n\t"   /* coeff * (K>>16  & 0xffff) */ \
+        "adds %[ql], %[ql], %[qh], lsl #16\n\t"               /* low 32 bits of coeff*Klo  */ \
+        "lsr  %[qh], %[qh], #16\n\t  adc %[qh], %[qh], #0\n\t" /* carry -> high bits        */ \
+        "movw %[t], #%c[k2]\n\t  mul  %[h],  %[c], %[t]\n\t"   /* coeff * (K>>32  & 0xffff) */ \
+        "movw %[t], #%c[k3]\n\t  mul  %[t],  %[c], %[t]\n\t"   /* coeff * (K>>48  & 0xffff) */ \
+        "add  %[h],  %[h], %[t], lsl #16\n\t"                 /* coeff*Khi (fits 32 bits)  */ \
+        "movw %[t], #%c[h0]\n\t  movt %[t], #%c[h1]\n\t"      /* round constant, low 32    */ \
+        "adds %[t], %[ql], %[t]\n\t"                          /* carry into the high word  */ \
+        "adc  %[p], %[h], %[qh]\n\t" \
+        "movw %[t], #%c[h2]\n\t  movt %[t], #%c[h3]\n\t"      /* round constant, high 32   */ \
+        "add  %[p], %[p], %[t]\n\t" \
+        "lsr  %[p], %[p], #%c[sh]\n\t"                        /* ((K*coeff)+HALF) >> 54    */ \
+        : [ql]"=&r"(_ql), [qh]"=&r"(_qh), [h]"=&r"(_h), [t]"=&r"(_t), [p]"=&r"(_p) \
+        : [c]"r"(_c), \
+          [k0]"i"((unsigned)(((MLKEM_V54 << 10)      ) & 0xffffu)), \
+          [k1]"i"((unsigned)(((MLKEM_V54 << 10) >> 16) & 0xffffu)), \
+          [k2]"i"((unsigned)(((MLKEM_V54 << 10) >> 32) & 0xffffu)), \
+          [k3]"i"((unsigned)(((MLKEM_V54 << 10) >> 48) & 0xffffu)), \
+          [h0]"i"((unsigned)(( MLKEM_V54_HALF        ) & 0xffffu)), \
+          [h1]"i"((unsigned)(( MLKEM_V54_HALF  >> 16) & 0xffffu)), \
+          [h2]"i"((unsigned)(( MLKEM_V54_HALF  >> 32) & 0xffffu)), \
+          [h3]"i"((unsigned)(( MLKEM_V54_HALF  >> 48) & 0xffffu)), \
+          [sh]"i"(54 - 32) \
+        : "cc"); \
+    (sword16)_p; })'''
+old11 = ("#define TO_COMP_WORD_11(v, i, j, k) \\\n"
+         "    (sword16)((((MLKEM_V53 << 11) * (word64)(v)[(i) * MLKEM_N + (j) + (k)]) + \\\n"
+         "               MLKEM_V53_HALF) >> 53)")
+new11 = r'''#define TO_COMP_WORD_11(v, i, j, k) __extension__({ \
+    unsigned int _c = (unsigned short)(v)[(i) * MLKEM_N + (j) + (k)]; \
+    unsigned int _ql, _qh, _h, _t, _p; \
+    __asm__( \
+        "movw %[t], #%c[k0]\n\t  mul  %[ql], %[c], %[t]\n\t"   /* coeff * (K      & 0xffff) */ \
+        "movw %[t], #%c[k1]\n\t  mul  %[qh], %[c], %[t]\n\t"   /* coeff * (K>>16  & 0xffff) */ \
+        "adds %[ql], %[ql], %[qh], lsl #16\n\t"               /* low 32 bits of coeff*Klo  */ \
+        "lsr  %[qh], %[qh], #16\n\t  adc %[qh], %[qh], #0\n\t" /* carry -> high bits        */ \
+        "movw %[t], #%c[k2]\n\t  mul  %[h],  %[c], %[t]\n\t"   /* coeff * (K>>32  & 0xffff) */ \
+        "movw %[t], #%c[k3]\n\t  mul  %[t],  %[c], %[t]\n\t"   /* coeff * (K>>48  & 0xffff) */ \
+        "add  %[h],  %[h], %[t], lsl #16\n\t"                 /* coeff*Khi (fits 32 bits)  */ \
+        "movw %[t], #%c[h0]\n\t  movt %[t], #%c[h1]\n\t"      /* round constant, low 32    */ \
+        "adds %[t], %[ql], %[t]\n\t"                          /* carry into the high word  */ \
+        "adc  %[p], %[h], %[qh]\n\t" \
+        "movw %[t], #%c[h2]\n\t  movt %[t], #%c[h3]\n\t"      /* round constant, high 32   */ \
+        "add  %[p], %[p], %[t]\n\t" \
+        "lsr  %[p], %[p], #%c[sh]\n\t"                        /* ((K*coeff)+HALF) >> 53    */ \
+        : [ql]"=&r"(_ql), [qh]"=&r"(_qh), [h]"=&r"(_h), [t]"=&r"(_t), [p]"=&r"(_p) \
+        : [c]"r"(_c), \
+          [k0]"i"((unsigned)(((MLKEM_V53 << 11)      ) & 0xffffu)), \
+          [k1]"i"((unsigned)(((MLKEM_V53 << 11) >> 16) & 0xffffu)), \
+          [k2]"i"((unsigned)(((MLKEM_V53 << 11) >> 32) & 0xffffu)), \
+          [k3]"i"((unsigned)(((MLKEM_V53 << 11) >> 48) & 0xffffu)), \
+          [h0]"i"((unsigned)(( MLKEM_V53_HALF        ) & 0xffffu)), \
+          [h1]"i"((unsigned)(( MLKEM_V53_HALF  >> 16) & 0xffffu)), \
+          [h2]"i"((unsigned)(( MLKEM_V53_HALF  >> 32) & 0xffffu)), \
+          [h3]"i"((unsigned)(( MLKEM_V53_HALF  >> 48) & 0xffffu)), \
+          [sh]"i"(53 - 32) \
+        : "cc"); \
+    (sword16)_p; })'''
+for old, new, name in ((old10, new10, "TO_COMP_WORD_10"), (old11, new11, "TO_COMP_WORD_11")):
+    assert s.count(old) == 1, "%s: expected 1 match, got %d" % (name, s.count(old))
+    s = s.replace(old, new, 1)
+open(f, "w").write(s)
+print("applied Section-12 constant-time fix to TO_COMP_WORD_10 and TO_COMP_WORD_11")
+PY
+fi
+
+cd "$SRC"
+./autogen.sh
+
+# same configuration as the crypto-benchmark wolfSSL build (buildit-mlkem-small, cortex-m3): ML-KEM enabled,
+# small-memory ML-KEM, everything else off, hardening on. WC_NO_RNG is fine: the PoC uses the deterministic
+# *WithRandom keygen/encapsulate and Decapsulate, none of which needs an RNG.
+./configure \
+  --host="$TOOLCHAIN" \
+  CC="$TOOLCHAIN-gcc" AR="$TOOLCHAIN-gcc-ar" RANLIB="$TOOLCHAIN-gcc-ranlib" STRIP="$TOOLCHAIN-strip" \
+  --prefix="$PREFIX" \
+  CFLAGS="-mcpu=cortex-m3 --specs=nosys.specs -flto -ffat-lto-objects \
+      -DHAVE_PK_CALLBACKS -DWOLFSSL_USER_IO -DWOLFSSL_NO_SOCK -DWC_NO_RNG -DNO_WRITEV -DNO_WOLFSSL_DIR \
+      -DWOLFSSL_MLKEM_SMALL -DWOLFSSL_MLKEM_MAKEKEY_SMALL_MEM -DWOLFSSL_MLKEM_ENCAPSULATE_SMALL_MEM" \
+  --enable-debug=no \
+  --disable-filesystem --disable-crypttests --disable-shared --enable-cryptonly \
+  --enable-mldsa=no --enable-mlkem=yes \
+  --enable-dh=no --enable-ecc=no --enable-aes=no --enable-aesgcm=no --enable-chacha=no \
+  --enable-pkcs8=no --enable-pkcs12=no --enable-tls=no --enable-tlsv12=no --enable-tls13=no \
+  --enable-asn=no --enable-rsa=no --enable-hkdf=no --enable-pwdbased=no --enable-hashdrbg=no \
+  --enable-sha=no --enable-aescbc=no \
+  --enable-harden=yes
+
+make
+make install
+
+echo
+echo "wolfCrypt ($MODE) built and installed in: $PREFIX"
+echo "  lib:     $PREFIX/lib/libwolfssl.a"
+echo "  headers: $PREFIX/include"
+if [ "$MODE" = patched ]; then
+  echo "next: make WOLFSSL_BUILD=$(basename "$PREFIX") && ./flash   (attack should detect no leak and stop)"
+else
+  echo "next: run 'make' (links against $PREFIX by default), then './flash'."
+fi

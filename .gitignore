@@ -1,0 +1,9 @@
+wolfssl-*-stable
+wolfssl-*-stable-patched
+wolfssl-build
+wolfssl-build-patched
+*.o
+poc-mlkem-umull-m3.bin
+poc-mlkem-umull-m3.map
+.wolfssl_build.last
+git_ignore/
